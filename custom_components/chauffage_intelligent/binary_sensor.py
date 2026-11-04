@@ -290,6 +290,10 @@ class ChaudiereSansDemandeBinarySensor(BinarySensorEntity):
     pendant que la chaudière tourne serait pire. Le défaut n'est déclaré
     qu'après BOILER_NO_DEMAND_GRACE_MINUTES minutes de situation continue
     (post-circulation de la chaudière, retard de la régulation).
+
+    Une pièce qui emprunte de la chaleur à une pièce liée (groupe) compte
+    comme une demande : son thermostat est au repos, mais elle n'a pas
+    encore atteint sa consigne.
     """
 
     _attr_has_entity_name = True
@@ -317,7 +321,7 @@ class ChaudiereSansDemandeBinarySensor(BinarySensorEntity):
         }
 
     def _any_room_heating(self) -> bool:
-        """True si au moins un thermostat de pièce est en chauffe."""
+        """True si au moins une pièce demande de la chaleur (thermostat en chauffe ou emprunt)."""
 
         for room_entry in self.hass.config_entries.async_entries(DOMAIN):
             if room_entry.data.get(ENTRY_TYPE) != ENTRY_TYPE_ROOM:
@@ -327,6 +331,15 @@ class ChaudiereSansDemandeBinarySensor(BinarySensorEntity):
             state = self.hass.states.get(config.get(CONF_CLIMATE))
 
             if state is not None and state.attributes.get("hvac_action") == "heating":
+                return True
+
+            scheduler = (
+                self.hass.data.get(DOMAIN, {})
+                .get(room_entry.entry_id, {})
+                .get("scheduler")
+            )
+
+            if scheduler is not None and scheduler.is_borrowing:
                 return True
 
         return False
