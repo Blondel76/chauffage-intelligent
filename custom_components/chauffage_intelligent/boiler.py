@@ -49,6 +49,19 @@ def _is_heater_open(hass: HomeAssistant, heater_entity: str) -> bool:
     return state.state == "on"
 
 
+def _is_room_borrowing(hass: HomeAssistant, entry) -> bool:
+    """True si la pièce emprunte de la chaleur à une pièce liée (groupe).
+
+    L'emprunt est mémorisé par le scheduler de la pièce : la pièce compte
+    comme une demande de chaleur tant qu'elle n'a pas atteint sa consigne,
+    même si la pièce d'origine a arrêté de chauffer.
+    """
+
+    scheduler = hass.data.get(DOMAIN, {}).get(entry.entry_id, {}).get("scheduler")
+
+    return scheduler is not None and scheduler.is_borrowing
+
+
 def _boiler_already_in_state(boiler_state, boiler_entity: str, should_run: bool) -> bool:
     """True si la chaudière est déjà dans l'état voulu (aucune commande à envoyer).
 
@@ -66,6 +79,10 @@ def _boiler_already_in_state(boiler_state, boiler_entity: str, should_run: bool)
 
 async def update_boiler_state(hass: HomeAssistant) -> None:
     """Turn the boiler on if any room is genuinely calling for heat with its valve/switch open.
+
+    Une pièce demande de la chaleur si son thermostat chauffe, ou si elle
+    emprunte de la chaleur à une pièce liée (emprunt mémorisé jusqu'à sa
+    consigne), à condition que sa vanne/son interrupteur soit ouvert.
 
     La commande n'est envoyée que si l'état de la chaudière diffère de
     l'état voulu. Le verrou évite que plusieurs pièces évaluées en même
@@ -99,7 +116,9 @@ async def update_boiler_state(hass: HomeAssistant) -> None:
 
             is_heating = climate_state.attributes.get("hvac_action") == "heating"
 
-            if is_heating and _is_heater_open(hass, heater_entity):
+            if (is_heating or _is_room_borrowing(hass, entry)) and _is_heater_open(
+                hass, heater_entity
+            ):
                 should_run = True
                 break
 
