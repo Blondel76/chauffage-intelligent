@@ -6,6 +6,13 @@ dans l'entité `sensor.chauffage_actuel_<pièce>`, puis aligne le thermostat
 dessus s'il diffère. Le planning a toujours la main, sauf pendant un boost :
 le preset du boost prend alors le dessus, sans tenir compte du sélecteur de
 mode, jusqu'à la fin du boost.
+
+Emprunt de chaleur (groupes de pièces) : une pièce au repos dont une pièce
+liée chauffe ouvre sa vanne si elle est sous sa consigne moins le seuil du
+groupe. L'emprunt est ensuite MÉMORISÉ : il continue même si la pièce
+d'origine s'arrête, jusqu'à ce que la pièce atteigne sa consigne plus la
+tolérance haute du thermostat (réglage de la pièce). La durée minimale
+entre deux cycles du thermostat s'applique aussi au redémarrage d'un emprunt.
 """
 
 from __future__ import annotations
@@ -23,6 +30,7 @@ from homeassistant.helpers.event import (
     async_track_time_change,
 )
 from homeassistant.helpers.start import async_at_started
+from homeassistant.util import dt as dt_util
 
 from .boiler import update_boiler_state
 from .calculations import (
@@ -40,8 +48,12 @@ from .const import (
     CONF_GROUP_THRESHOLD,
     CONF_HEATER_ENTITY,
     CONF_HEATING_TYPE,
+    CONF_HOT_TOLERANCE,
+    CONF_MIN_CYCLE,
     CONF_TEMP_INT,
     DEFAULT_GROUP_THRESHOLD,
+    DEFAULT_HOT_TOLERANCE,
+    DEFAULT_MIN_CYCLE,
     DOMAIN,
     ENTRY_TYPE,
     ENTRY_TYPE_CENTRAL,
@@ -97,6 +109,17 @@ def _same_temperature(current, wanted: float) -> bool:
         return abs(float(current) - float(wanted)) < 0.05
     except (TypeError, ValueError):
         return False
+
+
+def _setting(config: dict, key: str, default: float) -> float:
+    """Lit un réglage numérique positif ou nul, avec valeur par défaut."""
+
+    try:
+        value = float(config.get(key, default))
+    except (ValueError, TypeError):
+        return default
+
+    return value if value >= 0 else default
 
 
 def _find_room_entry_by_area(hass: HomeAssistant, area_id: str) -> ConfigEntry | None:
@@ -189,6 +212,18 @@ class ChauffageScheduler:
         # Dernier preset en échec, pour ne logger l'erreur qu'une fois.
         self._failed_preset: str | None = None
 
+        # Emprunt de chaleur à une pièce liée (groupe) : mémorisé jusqu'à ce
+        # que la pièce atteigne sa consigne + tolérance haute. L'heure du
+        # dernier arrêt sert à respecter la durée minimale entre deux cycles.
+        self._borrowing: bool = False
+        self._borrow_last_stop: datetime | None = None
+
+    @property
+    def is_borrowing(self) -> bool:
+        """True si la pièce emprunte actuellement de la chaleur à une pièce liée."""
+
+        return self._borrowing
+
     # ------------------------------------------------------------
     # Cycle de vie
     # ------------------------------------------------------------
@@ -241,6 +276,8 @@ class ChauffageScheduler:
                 remove()
 
         self._remove_listeners.clear()
+
+        self._borrowing = False
 
         if self._delayed_task is not None:
             self._delayed_task.cancel()
@@ -614,6 +651,81 @@ class ChauffageScheduler:
             )
 
     # ------------------------------------------------------------
+    # Emprunt de chaleur (groupes de pièces)
+    # ------------------------------------------------------------
+
+    def _stop_borrowing(self) -> None:
+        """Termine l'emprunt et note l'heure (durée minimale entre deux cycles)."""
+
+        if self._borrowing:
+            self._borrowing = False
+            self._borrow_last_stop = dt_util.utcnow()
+
+    def _evaluate_borrowing(self, climate_state, hvac_action: str | None) -> bool:
+        """Décide si la pièce emprunte de la chaleur à une pièce liée.
+
+        Comme un thermostat, avec les réglages de la pièce :
+        - démarrage : une pièce liée chauffe et température < consigne - seuil
+          du groupe (et durée minimale écoulée depuis le dernier arrêt) ;
+        - arrêt : température >= consigne + tolérance haute du thermostat.
+
+        L'emprunt est mémorisé : il continue même si la pièce d'origine s'est
+        arrêtée. Il s'arrête aussi si le thermostat de la pièce prend le
+        relais (il chauffe pour son propre compte) ou s'il est éteint.
+        """
+
+        # Thermostat éteint (fenêtre, chauffage général...) ou qui chauffe
+        # lui-même : pas d'emprunt.
+        if climate_state.state == "off" or hvac_action == "heating":
+            self._stop_borrowing()
+            return False
+
+        target = climate_state.attributes.get("temperature")
+
+        try:
+            target = float(target)
+        except (TypeError, ValueError):
+            self._stop_borrowing()
+            return False
+
+        config = {**self.entry.data, **self.entry.options}
+        current = get_float(self.hass, self.temp_int_entity, target)
+
+        # Emprunt en cours : on le garde jusqu'à consigne + tolérance haute.
+        if self._borrowing:
+            hot = _setting(config, CONF_HOT_TOLERANCE, DEFAULT_HOT_TOLERANCE)
+
+            if current >= target + hot:
+                self._stop_borrowing()
+                return False
+
+            return True
+
+        # Démarrage éventuel d'un emprunt.
+        if hvac_action != "idle":
+            return False
+
+        linked_areas, threshold = _get_linked_areas(self.hass, self.area_id)
+
+        if not linked_areas or not _any_linked_room_heating(self.hass, linked_areas):
+            return False
+
+        if current >= target - threshold:
+            return False
+
+        # Durée minimale depuis le dernier arrêt (protège vanne et relais).
+        if self._borrow_last_stop is not None:
+            min_cycle = timedelta(
+                minutes=_setting(config, CONF_MIN_CYCLE, DEFAULT_MIN_CYCLE)
+            )
+
+            if dt_util.utcnow() - self._borrow_last_stop < min_cycle:
+                return False
+
+        self._borrowing = True
+        return True
+
+    # ------------------------------------------------------------
     # Pilotage de l'entité de chauffe réelle (vanne ou interrupteur)
     # ------------------------------------------------------------
 
@@ -632,28 +744,16 @@ class ChauffageScheduler:
         # loguerait « Referenced entities ... are missing or not currently
         # available »). La sécurité de la pièce est déjà rouge dans ce cas.
         if not _is_available(self.hass, self.heater_entity):
+            self._stop_borrowing()
             await update_boiler_state(self.hass)
             return
 
         hvac_action = climate_state.attributes.get("hvac_action")
         should_activate = hvac_action == "heating"
 
-        if not should_activate and hvac_action == "idle":
-            linked_areas, threshold = _get_linked_areas(self.hass, self.area_id)
-
-            if linked_areas and _any_linked_room_heating(self.hass, linked_areas):
-                target = climate_state.attributes.get("temperature")
-
-                try:
-                    target = float(target)
-                except (TypeError, ValueError):
-                    target = None
-
-                if target is not None:
-                    current = get_float(self.hass, self.temp_int_entity, target)
-
-                    if current < target - threshold:
-                        should_activate = True
+        # Emprunt de chaleur à une pièce liée (mémorisé jusqu'à la consigne).
+        if self._evaluate_borrowing(climate_state, hvac_action):
+            should_activate = True
 
         # Sécurité : même si le thermostat demande à chauffer, on
         # n'ouvre jamais la vanne/l'interrupteur tant que la pièce est
@@ -662,6 +762,7 @@ class ChauffageScheduler:
         # température non réarmé...).
         if compute_room_security_state(self.hass, self.entry) == SECURITY_STATE_CRITICAL:
             should_activate = False
+            self._stop_borrowing()
 
         # La commande n'est envoyée que si l'état réel de la vanne/de
         # l'interrupteur diffère de l'état voulu : réévaluée chaque minute,
