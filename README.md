@@ -22,6 +22,7 @@
 - [Fonctionnement](#-fonctionnement)
 - [Installation](#-installation)
 - [Configuration](#-configuration)
+- [Carte Lovelace](#-carte-lovelace-optionnelle)
 - [Entités créées](#-entités-créées)
 - [Groupes de pièces](#-groupes-de-pièces)
 - [Sécurité](#-sécurité)
@@ -62,7 +63,6 @@
 
 </div>
 
-> 🖊️ *Captures d'écran à venir — remplacez les fichiers dans `images/` par vos propres captures une fois vos cartes Lovelace en place.*
 
 ---
 
@@ -153,6 +153,28 @@ Puis, un planning est demandé **pour chaque mode existant** dans votre sélecte
 07h00|confort, 22h30|eco, 23h30|hors_gel
 ```
 
+#### Réglages de la pièce
+
+Une fois la pièce créée, ses réglages se modifient via **Configurer** sur l'entrée de la pièce :
+
+<div align="center">
+
+![Options d'une pièce](images/screenshot-options-piece.png)
+
+</div>
+
+| Réglage | Défaut | Description |
+|---|---|---|
+| Écart pièce froide | 1 °C | Sous la consigne, la pièce est signalée « froide » (orange) |
+| Écart pièce chaude | 0,5 °C | Au-dessus de la consigne, la pièce est signalée « chaude » (orange) |
+| Délai sans montée de température | 30 min | Temps laissé à la pièce pour se réchauffer avant de déclarer un défaut |
+| Gain minimal de température | 0,3 °C | Gain attendu pendant ce délai |
+| Tolérance basse du thermostat | 0,3 °C | La chauffe démarre à consigne − tolérance basse |
+| Tolérance haute du thermostat | 0 °C | La chauffe s'arrête à consigne + tolérance haute |
+| Durée minimale entre deux changements chauffe/repos | 2 min | Protège la vanne et le relais des cycles trop courts |
+| Seuils d'humidité (élevée / très élevée / excessive) | 60 / 65 / 70 % | Niveaux du capteur `sensor.humidite_<pièce>` |
+| Activer le mode boost | non | Ajoute un interrupteur `switch.boost_<pièce>` (preset et durée réglables) |
+
 ### 3. Ajout d'un groupe *(optionnel)*
 
 Permet de relier des pièces thermiquement ouvertes (ex. cuisine ouverte sur le salon) afin qu'elles se réchauffent mutuellement.
@@ -162,6 +184,43 @@ Permet de relier des pièces thermiquement ouvertes (ex. cuisine ouverte sur le 
 | Nom du groupe | Nom libre |
 | Pièces du groupe | Sélection parmi les pièces déjà configurées |
 | Seuil de température | Écart (°C) toléré avant de déclencher le partage de chaleur |
+
+---
+
+## 🃏 Carte Lovelace *(optionnelle)*
+
+Une carte dédiée est disponible dans un dépôt séparé : **[chauffage-intelligent-card](https://github.com/Blondel76/chauffage-intelligent-card)**. Elle s'appuie sur les entités créées par l'intégration et se configure entièrement depuis l'éditeur de tableau de bord.
+
+<div align="center">
+
+![Carte d'une pièce](images/screenshot-dashboard-piece.png)
+
+</div>
+
+### Installation via HACS
+
+1. Dans HACS, menu **⋮ → Dépôts personnalisés**.
+2. Ajoutez `https://github.com/Blondel76/chauffage-intelligent-card` avec la catégorie **Dashboard**.
+3. Recherchez **Chauffage intelligent card**, installez-la puis rechargez la page du navigateur.
+
+### Les trois cartes
+
+| Carte | Type | Réglages |
+|---|---|---|
+| **Pièce** — thermostat, consigne, temps de chauffe du jour, humidité, aération, fenêtre | `custom:chauffage-intelligent-card` | `area` : la pièce |
+| **Central** — marche/arrêt général, pièces en chauffe, mode de la maison, chaudière | `custom:chauffage-intelligent-central-card` | Aucun : tout est lu dans la configuration centrale |
+| **Pièce sans thermostat** — température, humidité, aération et fenêtre | `custom:chauffage-intelligent-sensor-card` | `name`, `area`, `temperature_entity`, `humidity_entity`, `window_entity` |
+
+Exemple en YAML :
+
+```yaml
+type: custom:chauffage-intelligent-card
+area: bureau_salle_de_jeux
+```
+
+`area` est l'identifiant de la pièce, celui qu'on retrouve dans ses entités (`sensor.securite_bureau_salle_de_jeux`...). L'éditeur visuel le propose dans une liste.
+
+> 💡 Les cartes gardent toujours le thème sombre, quel que soit le thème de votre profil.
 
 ---
 
