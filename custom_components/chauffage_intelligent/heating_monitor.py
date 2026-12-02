@@ -46,9 +46,11 @@ from .const import (
     CONF_AREA,
     CONF_CLIMATE,
     CONF_HEATER_ENTITY,
+    CONF_HOT_TOLERANCE,
     CONF_NO_RISE_DELAY,
     CONF_NO_RISE_DELTA,
     CONF_TEMP_INT,
+    DEFAULT_HOT_TOLERANCE,
     DEFAULT_NO_RISE_DELAY,
     DEFAULT_NO_RISE_DELTA,
     FAULT_REASON_NO_RISE,
@@ -282,8 +284,16 @@ class RoomHeatingMonitor:
             self._reference_temp = temp
             self._reference_target = target
             self._reference_requested = requested
+            # Le thermostat chauffe jusqu'à consigne + tolérance haute (pas
+            # seulement jusqu'à la consigne) : l'estimation doit viser la
+            # même température, sinon elle est trop courte et déclenche un
+            # faux défaut « chauffe trop longue ».
+            hot = _float_setting(config, CONF_HOT_TOLERANCE, DEFAULT_HOT_TOLERANCE)
             self._estimate_minutes = calculate_heating_time(
-                self.hass, config, self._read_coefficient()
+                self.hass,
+                config,
+                self._read_coefficient(),
+                target=target + hot if requested else None,
             )
             return
 

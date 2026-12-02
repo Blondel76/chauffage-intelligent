@@ -38,13 +38,19 @@ DEFAULT_HOT_OFFSET = 0.5
 """Suivi « la température ne monte pas » (réglable par pièce, dans l'UI de la pièce)"""
 CONF_NO_RISE_DELAY = "Délai sans montée de température (min)"
 CONF_NO_RISE_DELTA = "Gain minimal de température (°C)"
-DEFAULT_NO_RISE_DELAY = 10
-DEFAULT_NO_RISE_DELTA = 0.2
+DEFAULT_NO_RISE_DELAY = 30
+DEFAULT_NO_RISE_DELTA = 0.3
+"""Anciennes valeurs par défaut (10 min / 0,2 °C), trop sévères pour un
+chauffage gaz (retard vanne + radiateur froid + capteurs Zigbee qui ne
+remontent la température que toutes les quelques minutes). Les pièces qui
+les ont encore sont migrées vers les nouvelles valeurs au chargement."""
+LEGACY_NO_RISE_DELAY = 10
+LEGACY_NO_RISE_DELTA = 0.2
 """Défaut aussi déclaré si la chauffe dure plus de (multiple x temps de chauffe estimé) + marge.
 La marge fixe évite les faux défauts sur les petits écarts de température, où
 l'estimation est très courte alors que la vanne et le capteur ont un retard fixe."""
 NO_RISE_ESTIMATE_FACTOR = 1.5
-NO_RISE_ESTIMATE_MARGIN_MINUTES = 10
+NO_RISE_ESTIMATE_MARGIN_MINUTES = 20
 FAULT_REASON_NO_RISE = "no_rise"
 FAULT_REASON_TOO_LONG = "too_long"
 
@@ -100,6 +106,11 @@ DERIVE_INTERVAL_MINUTES = 3
 """Types d'entrées pour la config des valves"""
 VALVE_OPEN_TEMP = 29
 VALVE_CLOSED_TEMP = 7
+
+"""Délai de grâce avant qu'une entité indisponible ne déclenche une alerte.
+Les appareils Zigbee/Z-Wave sur pile perdent souvent la liaison quelques
+secondes : sans ce délai, chaque micro-coupure passait la pièce en rouge."""
+UNAVAILABLE_GRACE_MINUTES = 5
 
 """Seuils pour l'aération (différence d'humidité absolue int/ext, en g/m³)"""
 AERATION_SEUIL_RECOMMANDEE = 1.0

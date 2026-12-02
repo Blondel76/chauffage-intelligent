@@ -14,8 +14,11 @@ les autres causes sont recalculées en continu.
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
+
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, State
+from homeassistant.util import dt as dt_util
 
 from .calculations import is_room_cold, is_room_hot
 from .const import (
@@ -32,6 +35,8 @@ from .const import (
     SECURITY_STATE_OFF,
     SECURITY_STATE_OK,
     SECURITY_STATE_WARNING,
+    UNAVAILABLE_GRACE_MINUTES,
+    VALVE_CLOSED_TEMP,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -59,6 +64,51 @@ def _clear_reported(key: str) -> None:
     if key in _REPORTED:
         _REPORTED.discard(key)
         _LOGGER.info("[Sécurité] Problème résolu (%s)", key)
+
+
+# Entités dont la panne ne met pas la pièce en danger : elles donnent une
+# alerte orange, pas rouge, et ne bloquent pas le chauffage.
+# - capteur extérieur : ne sert qu'à affiner le temps de chauffe ;
+# - capteur de fenêtre/porte : indisponible, il ne change déjà rien (ni
+#   coupure, ni remise en chauffe).
+NON_CRITICAL_KEYS = (CONF_TEMP_EXT, CONF_DOOR_SENSOR)
+
+
+def _unavailable_too_long(state: State) -> bool:
+    """True si l'entité est unknown/unavailable depuis plus du délai de grâce.
+
+    Une micro-coupure (appareil sur pile qui perd la liaison quelques
+    secondes) ne déclenche donc plus d'alerte.
+    """
+
+    return dt_util.utcnow() - state.last_changed >= timedelta(
+        minutes=UNAVAILABLE_GRACE_MINUTES
+    )
+
+
+def _valve_closed_by_integration(
+    hass: HomeAssistant, room_entry: ConfigEntry, state: State
+) -> bool:
+    """True si une vanne en « off » a été fermée par l'intégration elle-même.
+
+    Beaucoup de têtes thermostatiques passent d'elles-mêmes en mode « off »
+    quand on leur envoie la consigne de fermeture (VALVE_CLOSED_TEMP). Ce
+    n'est alors pas une coupure manuelle. Le scheduler de la pièce mémorise
+    s'il a fermé la vanne ; à défaut (scheduler pas encore prêt), une
+    consigne égale à la consigne de fermeture suffit.
+    """
+
+    scheduler = (
+        hass.data.get(DOMAIN, {}).get(room_entry.entry_id, {}).get("scheduler")
+    )
+
+    if scheduler is not None and scheduler.valve_closed_by_us is not None:
+        return scheduler.valve_closed_by_us
+
+    try:
+        return abs(float(state.attributes.get("temperature")) - VALVE_CLOSED_TEMP) < 0.05
+    except (TypeError, ValueError):
+        return False
 
 
 def _get_central_boiler_entity(hass: HomeAssistant) -> str | None:
@@ -89,6 +139,9 @@ def _central_boiler_problem(hass: HomeAssistant) -> str | None:
         return f"Chaudière introuvable : {boiler_entity}"
 
     if state.state in ("unknown", "unavailable"):
+        if not _unavailable_too_long(state):
+            return None
+
         _warn_once(
             f"boiler_unavailable:{boiler_entity}",
             "[Sécurité] Chaudière indisponible : %s (état : %s)",
@@ -103,20 +156,28 @@ def _central_boiler_problem(hass: HomeAssistant) -> str | None:
     return None
 
 
-def _room_critical_problems(
-    hass: HomeAssistant, config: dict, heating_should_be_active: bool
-) -> list[str]:
-    """Liste les problèmes de température int/ext, vanne/interrupteur et capteur de porte.
+def _room_problems(
+    hass: HomeAssistant,
+    room_entry: ConfigEntry,
+    config: dict,
+    heating_should_be_active: bool,
+) -> tuple[list[str], list[str]]:
+    """Problèmes des capteurs, de la vanne/l'interrupteur et du capteur de porte.
+
+    Retourne (problèmes critiques -> rouge, avertissements -> orange).
 
     La disponibilité (introuvable/unknown/unavailable) est vérifiée en tout
     temps, été comme hiver, pour détecter une panne avant même le premier
-    besoin de chauffe. La vanne "coupée manuellement" (hvac_mode off alors
-    qu'elle devrait chauffer) n'est en revanche un problème que si le
-    chauffage est censé être actif : sinon, la couper (via l'interrupteur
-    général ou le climate de la pièce) est un comportement normal, pas une
-    panne.
+    besoin de chauffe. Une indisponibilité n'est signalée qu'au-delà du
+    délai de grâce (UNAVAILABLE_GRACE_MINUTES). Le capteur extérieur et le
+    capteur de porte ne donnent qu'un avertissement (orange).
+
+    La vanne "coupée manuellement" (hvac_mode off alors qu'elle devrait
+    chauffer) n'est un problème que si le chauffage est censé être actif
+    ET que ce n'est pas l'intégration qui l'a fermée.
     """
     problems: list[str] = []
+    warnings: list[str] = []
 
     for key in (
         CONF_TEMP_INT,
@@ -129,6 +190,7 @@ def _room_critical_problems(
         if not entity_id:
             continue
 
+        target = warnings if key in NON_CRITICAL_KEYS else problems
         state = hass.states.get(entity_id)
 
         if state is None:
@@ -137,33 +199,33 @@ def _room_critical_problems(
                 "[Sécurité] Entité introuvable dans HA : %s",
                 entity_id,
             )
-            problems.append(f"Entité introuvable : {entity_id}")
+            target.append(f"Entité introuvable : {entity_id}")
             continue
 
         if state.state in ("unknown", "unavailable"):
+            # Micro-coupure : on attend la fin du délai de grâce.
+            if not _unavailable_too_long(state):
+                continue
+
             _warn_once(
                 f"unavailable:{entity_id}",
                 "[Sécurité] Entité indisponible : %s (état : %s)",
                 entity_id,
                 state.state,
             )
-            problems.append(f"Entité indisponible : {entity_id}")
+            target.append(f"Entité indisponible : {entity_id}")
             continue
 
         # Entité de nouveau disponible : on réinitialise ses signalements.
         _clear_reported(f"missing:{entity_id}")
         _clear_reported(f"unavailable:{entity_id}")
 
-        # Une vanne pilotée en climate (chauffage gaz) n'est mise en
-        # hvac_mode "off" par l'intégration elle-même QUE lorsque le
-        # chauffage est globalement coupé (cf. switch.py). La voir passer
-        # à "off" alors que le chauffage devrait être actif signifie donc
-        # qu'elle a été coupée manuellement.
         if key == CONF_HEATER_ENTITY:
             manually_off = (
                 heating_should_be_active
                 and entity_id.startswith("climate.")
                 and state.state == "off"
+                and not _valve_closed_by_integration(hass, room_entry, state)
             )
 
             if manually_off:
@@ -176,7 +238,7 @@ def _room_critical_problems(
             else:
                 _clear_reported(f"manual_off:{entity_id}")
 
-    return problems
+    return problems, warnings
 
 
 def get_room_critical_entities(hass: HomeAssistant, room_entry: ConfigEntry) -> list[str]:
@@ -251,7 +313,9 @@ def compute_room_security(
     room_on = climate_state.state != "off"
     heating_should_be_active = master_on and room_on
 
-    problems = _room_critical_problems(hass, config, heating_should_be_active)
+    problems, sensor_warnings = _room_problems(
+        hass, room_entry, config, heating_should_be_active
+    )
 
     boiler_problem = _central_boiler_problem(hass)
 
@@ -266,10 +330,15 @@ def compute_room_security(
     if problems:
         return SECURITY_STATE_CRITICAL, problems
 
+    # Capteur secondaire en panne (extérieur, porte) : orange, même
+    # chauffage éteint, pour ne pas découvrir la panne seulement l'hiver.
     if not heating_should_be_active:
+        if sensor_warnings:
+            return SECURITY_STATE_WARNING, sensor_warnings
+
         return SECURITY_STATE_OFF, []
 
-    warnings: list[str] = []
+    warnings: list[str] = list(sensor_warnings)
 
     if is_room_cold(hass, config):
         warnings.append("Pièce froide")

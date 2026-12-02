@@ -1,7 +1,7 @@
 {
   "domain": "chauffage_intelligent",
   "name": "Chauffage Intelligent",
-  "version": "1.0.0",
+  "version": "1.8.0",
   "documentation": "https://github.com/Blondel76/chauffage-intelligent",
   "issue_tracker": "https://github.com/Blondel76/chauffage-intelligent/issues",
   "codeowners": ["@Blondel76"],

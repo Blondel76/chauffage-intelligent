@@ -198,18 +198,24 @@ Un groupe permet à une pièce **idle** (qui n'a pas besoin de chauffer selon sa
 
 ## 🛡️ Sécurité
 
-Chaque pièce dispose d'un capteur `sensor.securite_<pièce>` recalculé **en continu**, sans latch ni réarmement :
+Chaque pièce dispose d'un capteur `sensor.securite_<pièce>` recalculé **en continu**. L'attribut `raisons` donne la cause de l'alerte.
 
 | État | Signification |
 |---|---|
 | 🔘 **Gris** | Chauffage éteint pour la pièce (normal, pas d'alerte) |
 | 🟢 **Vert** | Tout fonctionne normalement |
+| 🟠 **Orange** | Pièce trop froide ou trop chaude, ou capteur secondaire (extérieur, fenêtre/porte) en panne — le chauffage continue |
 | 🔴 **Rouge** | Problème détecté — le chauffage de la pièce est **automatiquement bloqué** |
 
 Le passage au rouge est déclenché par :
-- un capteur de température (int/ext) introuvable ou indisponible,
-- une vanne/interrupteur du radiateur introuvable, indisponible, ou coupée manuellement alors que le chauffage devrait être actif,
-- une chaudière centrale introuvable ou indisponible.
+- le capteur de température intérieure introuvable, ou indisponible depuis plus de **5 minutes**,
+- une vanne/interrupteur du radiateur introuvable, indisponible depuis plus de 5 minutes, ou coupée manuellement alors que le chauffage devrait être actif,
+- une chaudière centrale introuvable ou indisponible depuis plus de 5 minutes,
+- un défaut de montée en température (voir ci-dessous), qui reste rouge jusqu'au réarmement de la pièce.
+
+> 💡 Les micro-coupures des appareils Zigbee/Z-Wave (quelques secondes ou minutes) ne déclenchent plus d'alerte. Une vanne que l'intégration a fermée et qui passe d'elle-même en mode `off` n'est pas considérée comme « coupée manuellement » : elle est remise en chauffe automatiquement quand la pièce en a besoin.
+
+**Défaut de montée en température** (réglable par pièce) : une fois la vanne ouverte et la chaudière en marche, la pièce doit gagner au moins **0,3 °C en 30 minutes** (valeurs par défaut). Un défaut « chauffe trop longue » est aussi déclaré si la chauffe dure nettement plus que le temps estimé (1,5 × l'estimation + 20 min).
 
 ---
 

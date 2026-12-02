@@ -12,14 +12,20 @@ from .const import (
     CONF_CLIMATE,
     CONF_HEATING_TYPE,
     CONF_MODE_SELECTOR,
+    CONF_NO_RISE_DELAY,
+    CONF_NO_RISE_DELTA,
     CONF_TEMP_EXT_CENTRAL,
     CONF_WEATHER_ENTITY,
+    DEFAULT_NO_RISE_DELAY,
+    DEFAULT_NO_RISE_DELTA,
     DOMAIN,
     ENTRY_TYPE,
     ENTRY_TYPE_CENTRAL,
     ENTRY_TYPE_GROUP,
     ENTRY_TYPE_ROOM,
     HEATING_TYPE_GAS,
+    LEGACY_NO_RISE_DELAY,
+    LEGACY_NO_RISE_DELTA,
     climate_entity_id,
     slugify_area,
 )
@@ -63,6 +69,44 @@ def _migrate_room_climate(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     hass.config_entries.async_update_entry(
         entry, data={**entry.data, CONF_CLIMATE: climate_id}
+    )
+
+
+def _migrate_no_rise_defaults(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remplace les anciennes valeurs par défaut du suivi de montée en température.
+
+    Une pièce qui a encore exactement l'ancien réglage par défaut (10 min,
+    0,2 °C) passe au nouveau (30 min, 0,3 °C). Une valeur choisie à la main
+    (différente de l'ancien défaut) est conservée.
+    """
+
+    legacy = {
+        CONF_NO_RISE_DELAY: (LEGACY_NO_RISE_DELAY, DEFAULT_NO_RISE_DELAY),
+        CONF_NO_RISE_DELTA: (LEGACY_NO_RISE_DELTA, DEFAULT_NO_RISE_DELTA),
+    }
+
+    def _migrate(values: dict) -> dict | None:
+        changed = dict(values)
+
+        for key, (old, new) in legacy.items():
+            try:
+                if key in changed and abs(float(changed[key]) - old) < 1e-6:
+                    changed[key] = new
+            except (TypeError, ValueError):
+                continue
+
+        return changed if changed != values else None
+
+    new_data = _migrate(dict(entry.data))
+    new_options = _migrate(dict(entry.options))
+
+    if new_data is None and new_options is None:
+        return
+
+    hass.config_entries.async_update_entry(
+        entry,
+        data=new_data if new_data is not None else entry.data,
+        options=new_options if new_options is not None else entry.options,
     )
 
 
@@ -157,6 +201,7 @@ async def async_setup_entry(
         return True
 
     _migrate_room_climate(hass, entry)
+    _migrate_no_rise_defaults(hass, entry)
 
     mode_selector = _get_central_mode_selector(hass)
     resolver = PlanningResolver(hass, entry, mode_selector)

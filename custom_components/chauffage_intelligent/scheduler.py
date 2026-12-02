@@ -218,6 +218,18 @@ class ChauffageScheduler:
         self._borrowing: bool = False
         self._borrow_last_stop: datetime | None = None
 
+        # Vanne (climate) fermée par l'intégration : beaucoup de têtes
+        # thermostatiques passent d'elles-mêmes en « off » à la consigne de
+        # fermeture. La sécurité ne doit alors pas y voir une coupure
+        # manuelle. None = pas encore déterminé (premier passage).
+        self._valve_closed_by_us: bool | None = None
+
+    @property
+    def valve_closed_by_us(self) -> bool | None:
+        """True si c'est l'intégration qui a fermé la vanne (None = inconnu)."""
+
+        return self._valve_closed_by_us
+
     @property
     def is_borrowing(self) -> bool:
         """True si la pièce emprunte actuellement de la chaleur à une pièce liée."""
@@ -775,21 +787,84 @@ class ChauffageScheduler:
             wanted_state = "on" if should_activate else "off"
 
             if heater_state is None or heater_state.state != wanted_state:
-                await self.hass.services.async_call(
+                await self._call_heater(
                     "switch",
                     "turn_on" if should_activate else "turn_off",
                     {"entity_id": self.heater_entity},
                 )
         else:
-            wanted_temp = VALVE_OPEN_TEMP if should_activate else VALVE_CLOSED_TEMP
-
-            if heater_state is None or not _same_temperature(
-                heater_state.attributes.get("temperature"), wanted_temp
-            ):
-                await self.hass.services.async_call(
-                    "climate",
-                    "set_temperature",
-                    {"entity_id": self.heater_entity, "temperature": wanted_temp},
-                )
+            await self._apply_valve(heater_state, should_activate)
 
         await update_boiler_state(self.hass)
+
+    async def _apply_valve(self, heater_state, should_activate: bool) -> None:
+        """Ouvre/ferme une vanne pilotée en climate (chauffage gaz).
+
+        - Fermeture : consigne VALVE_CLOSED_TEMP. Si la vanne était en
+          marche, on mémorise que c'est nous qui la fermons (elle peut
+          ensuite passer d'elle-même en « off »). Une vanne déjà en « off »
+          ne change pas ce mémo : si quelqu'un l'a coupée à la main, la
+          sécurité continue de le signaler.
+        - Ouverture : une vanne que NOUS avons fermée et qui est passée en
+          « off » est remise en mode chauffe avant de recevoir la consigne
+          d'ouverture.
+        """
+
+        if heater_state is None:
+            return
+
+        current_temp = heater_state.attributes.get("temperature")
+        is_off = heater_state.state == "off"
+
+        # Premier passage (démarrage de HA) : une vanne en « off » à la
+        # consigne de fermeture a été fermée par l'intégration.
+        if self._valve_closed_by_us is None:
+            self._valve_closed_by_us = is_off and _same_temperature(
+                current_temp, VALVE_CLOSED_TEMP
+            )
+
+        if not should_activate:
+            if not is_off:
+                self._valve_closed_by_us = True
+
+            if not _same_temperature(current_temp, VALVE_CLOSED_TEMP):
+                await self._call_heater(
+                    "climate",
+                    "set_temperature",
+                    {"entity_id": self.heater_entity, "temperature": VALVE_CLOSED_TEMP},
+                )
+            return
+
+        if is_off and self._valve_closed_by_us:
+            await self._call_heater(
+                "climate",
+                "set_hvac_mode",
+                {"entity_id": self.heater_entity, "hvac_mode": "heat"},
+            )
+
+        self._valve_closed_by_us = False
+
+        if not _same_temperature(current_temp, VALVE_OPEN_TEMP):
+            await self._call_heater(
+                "climate",
+                "set_temperature",
+                {"entity_id": self.heater_entity, "temperature": VALVE_OPEN_TEMP},
+            )
+
+    async def _call_heater(self, domain: str, service: str, data: dict) -> None:
+        """Commande la vanne/l'interrupteur sans faire planter la boucle.
+
+        Une commande refusée est simplement loguée : l'écart avec l'état
+        voulu persiste et elle sera renvoyée à la passe suivante.
+        """
+
+        try:
+            await self.hass.services.async_call(domain, service, data, blocking=True)
+        except HomeAssistantError as err:
+            _LOGGER.warning(
+                "[Chauffe] Commande %s.%s refusée par %s : %s",
+                domain,
+                service,
+                self.heater_entity,
+                err,
+            )
